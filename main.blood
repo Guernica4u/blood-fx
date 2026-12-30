@@ -1,0 +1,371 @@
+/// Watches for windows being dragged and swaps in a bent picture of them until they come to rest.
+namespace wobbly
+
+// Messages to our own thread.
+priv const MSG_GRAB: u32 = 0x8001
+priv const MSG_RELEASE: u32 = 0x8002
+priv const MSG_TRAY: u32 = 0x8003
+priv const MSG_ADD_TRAY: u32 = 0x8004
+priv const MSG_QUIT: u32 = 0x8005
+/// The settings window changed something.
+pub const MSG_RELOAD: u32 = 0x8006
+
+priv const ENGINE_TITLE: str = "Wobbly Windows"
+priv const ENGINE_LOCK: str = "WobblyWindows.Running"
+
+priv const EVENT_DRAG_START: u32 = 0x000a
+priv const EVENT_DRAG_END: u32 = 0x000b
+
+priv const MENU_QUIT: u64 = 3
+priv const MENU_SETTINGS: u64 = 4
+priv const MENU_MODE: u64 = 10
+
+/// One window being wobbled, from the grab until it has come to rest.
+struct Wobble {
+    hwnd: u64
+    mesh: Mesh
+    start: Rect
+    rect: Rect
+    /// Where the cursor holds the window, 0..1. None once released.
+    grab: Option<Vec2>
+    /// The cursor, how far it is from the window's corner, and since when it has been still.
+    cursor: Point
+    hold: Vec2
+    still: u64
+    /// Our picture is up and the real window is see-through.
+    showing: bool
+    last_frame: u64
+    last_move: u64
+}
+
+struct App {
+    main: u64
+    stage: Stage
+    film: Film
+    wobble: Option<Wobble>
+    mode: u64
+}
+
+@c_fn("wobbly_on_event")
+pub fn on_event(_hook: u64, event: u32, hwnd: u64, object: i32, _child: i32, _thread: u32, _time: u32) {
+    if object != 0 { return }
+    provide { Win } {
+        let m = if event == EVENT_DRAG_START { MSG_GRAB } else { MSG_RELEASE }
+        let _ = Win.PostThreadMessageW(Win.GetCurrentThreadId(), m, hwnd, 0)
+    }
+}
+
+@c_fn("wobbly_wndproc")
+pub fn wndproc(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { Win } {
+        let me = Win.GetCurrentThreadId()
+        if message == 0x0010 { // WM_CLOSE
+            let _ = Win.PostThreadMessageW(me, MSG_QUIT, 0, 0)
+            return 0
+        }
+        if message == MSG_TRAY || message == MSG_RELOAD {
+            let _ = Win.PostThreadMessageW(me, message, wparam, lparam)
+            return 0
+        }
+        // Explorer restarted and forgot our icon.
+        if message >= 0xc000 && message == Win.RegisterWindowMessageW(wide("TaskbarCreated")) {
+            let _ = Win.PostThreadMessageW(me, MSG_ADD_TRAY, 0, 0)
+        }
+        Win.DefWindowProcW(hwnd, message, wparam, lparam)
+    }
+}
+
+priv fn rect_of(b: Box4) -> Rect {
+    Rect { x: b.left.to_f32(), y: b.top.to_f32(), w: (b.right - b.left).to_f32(), h: (b.bottom - b.top).to_f32() }
+}
+
+/// The part of the window you can see, without Windows' invisible resize borders.
+priv fn window_rect(hwnd: u64) -> Option<Rect> needs { Win } {
+    let b = Box4 { left: 0, top: 0, right: 0, bottom: 0 }
+    if Win.dwm_rect(hwnd, 9, mut b, 16) != 0 || b.right - b.left < 48 || b.bottom - b.top < 24 { return .None }
+    .Some(rect_of(b))
+}
+
+priv fn on_screen(hwnd: u64) -> bool needs { Win } {
+    let cloaked: u32 = 0
+    let _ = Win.dwm_u32(hwnd, 14, mut cloaked, 4)
+    Win.IsWindow(hwnd) != 0 && Win.IsWindowVisible(hwnd) != 0 && Win.IsIconic(hwnd) == 0 && cloaked == 0
+}
+
+priv fn cursor() -> Point needs { Win } {
+    let p = Point { x: 0, y: 0 }
+    let _ = Win.GetCursorPos(mut p)
+    p
+}
+
+priv fn cursor_in(r: Rect) -> Vec2 needs { Win } {
+    let p = cursor()
+    Vec2 { x: std.f32.clamp((p.x.to_f32() - r.x) / r.w, 0.0, 1.0), y: std.f32.clamp((p.y.to_f32() - r.y) / r.h, 0.0, 1.0) }
+}
+
+/// Dragging an edge also counts as "move or size"; those stay stiff.
+priv fn is_resizing(hwnd: u64) -> bool needs { Win } {
+    let p = cursor()
+    let at = ((p.y & 0xffff) << 16 | (p.x & 0xffff)).to_i64()
+    let hit: u64 = 0
+    let _ = Win.SendMessageTimeoutW(hwnd, 0x0084, 0, at, 2, 50, mut hit)
+    hit >= 10 && hit <= 17
+}
+
+/// 1.5 on a monitor set to 150%.
+pub fn scale_of(hwnd: u64) -> f32 needs { Win } { std.num.max(Win.GetDpiForWindow(hwnd), 96u32).to_f32() / 96.0 }
+
+fn App.grab(mut app: App, hwnd: u64) needs { Win, Com } {
+    if is_resizing(hwnd) { return app.finish() }
+    let .Some(rect) = window_rect(hwnd) else { return }
+    let now = std.perf.now_ns()
+    let at = cursor()
+    let hold = Vec2 { x: at.x.to_f32() - rect.x, y: at.y.to_f32() - rect.y }
+    // Caught again while still wobbling: keep the motion going.
+    if app.wobble is .Some(w) && w.hwnd == hwnd {
+        let again = std.mem.replace(mut app.wobble, .None)
+        if move again is .Some(w) {
+            w.grab = .Some(cursor_in(rect))
+            w.cursor = at
+            w.hold = hold
+            w.still = now
+            w.last_move = now
+            app.wobble = .Some(move w)
+        }
+        return
+    }
+    app.finish()
+    // Everything slow happens now, before the window moves.
+    if !on_screen(hwnd) || !app.picture(hwnd, rect, now) { return app.finish() }
+    now = std.perf.now_ns()
+    app.wobble = .Some(Wobble {
+        hwnd, mesh: Mesh.new(rect), start: rect, rect,
+        grab: .Some(cursor_in(rect)), cursor: at, hold, still: now,
+        showing: false, last_frame: now, last_move: now,
+    })
+}
+
+/// Takes the window's picture and lays it out, ready to bend.
+priv fn App.picture(mut app: App, hwnd: u64, rect: Rect, now: u64) -> bool needs { Win, Com } {
+    let sx = Win.GetSystemMetrics(76)
+    let sy = Win.GetSystemMetrics(77)
+    let sw = Win.GetSystemMetrics(78)
+    let sh = Win.GetSystemMetrics(79)
+    app.stage.screen = Rect { x: sx.to_f32(), y: sy.to_f32(), w: sw.to_f32(), h: sh.to_f32() }
+    let _ = Win.SetWindowPos(app.stage.hwnd, 0, sx, sy, sw, sh, 0x0014)
+    let square = Win.IsZoomed(hwnd) != 0 || Win.IsWindowArranged(hwnd) != 0
+    app.film.load(hwnd, rect, if square { 0.0 } else { 8.0 * scale_of(hwnd) }, now) && app.stage.load(rect.w, rect.h)
+}
+
+fn App.release(mut app: App, hwnd: u64) needs { Win, Com } {
+    let done = false
+    if app.wobble is .Some(w) && w.hwnd == hwnd { done = !w.showing }
+    if done { return app.finish() } // just a click
+    let was = std.mem.replace(mut app.wobble, .None)
+    if move was is .Some(w) {
+        if w.hwnd == hwnd { w.grab = .None }
+        app.wobble = .Some(move w)
+    }
+}
+
+/// Puts the real window back and takes our picture down.
+fn App.finish(mut app: App) needs { Win, Com } {
+    if app.wobble is .Some(w) && w.showing {
+        show(w.hwnd)
+        // Let the real window reach the screen before its stand-in leaves.
+        let _ = Win.DwmFlush()
+        let _ = Win.DwmFlush()
+        let _ = Win.ShowWindow(app.stage.hwnd, 0)
+    }
+    app.wobble = .None
+    app.stage.clear()
+    app.film.unload()
+}
+
+/// Moves everything on by one screen refresh.
+fn App.tick(mut app: App) needs { Win, Com } {
+    let taken = std.mem.replace(mut app.wobble, .None)
+    let .Some(w) = move taken else { return }
+    let go_on = app.frame(mut w)
+    app.wobble = .Some(move w)
+    if !go_on { return app.finish() }
+    let _ = Win.DwmFlush()
+}
+
+/// Where the window belongs right now. Dragged windows trail the cursor when their app is busy, so
+/// while the button is down this follows the cursor itself.
+priv fn Wobble.place(mut w: Wobble, real: Rect, now: u64, dt: f32) -> Rect needs { Win } {
+    let at = cursor()
+    if at.x != w.cursor.x || at.y != w.cursor.y { w.still = now }
+    w.cursor = at
+    let button = Win.GetAsyncKeyState(1) < 0 || Win.GetAsyncKeyState(2) < 0
+    // In case the "released" event never came.
+    if !button && now - w.last_move > 1_000_000_000 { w.grab = .None }
+    let hold = Vec2 { x: at.x.to_f32() - real.x, y: at.y.to_f32() - real.y }
+    if !button || w.grab.is_none() {
+        w.hold = hold
+        return real
+    }
+    // The real window has caught up once the cursor rests. Drift there; a jump would show.
+    if now - w.still > 60_000_000 {
+        let k: f32 = dt / (dt + 0.08)
+        w.hold = Vec2 { x: w.hold.x + (hold.x - w.hold.x) * k, y: w.hold.y + (hold.y - w.hold.y) * k }
+    }
+    Rect { x: at.x.to_f32() - w.hold.x, y: at.y.to_f32() - w.hold.y, w: real.w, h: real.h }
+}
+
+/// False when the wobble is over.
+priv fn App.frame(mut app: App, mut w: Wobble) -> bool needs { Win, Com } {
+    if !on_screen(w.hwnd) { return false }
+    let .Some(rect) = window_rect(w.hwnd) else { return false }
+    let now = std.perf.now_ns()
+    let dt = std.f32.clamp((now - w.last_frame).to_f32() / 1.0e9, 0.0005, 0.05)
+    w.last_frame = now
+    let resized = rect.w != w.rect.w || rect.h != w.rect.h
+    if rect != w.rect { w.last_move = now }
+    if resized {
+        // A maximised window shrinks when pulled loose, so the held spot changes.
+        if w.grab.is_some() { w.grab = .Some(cursor_in(rect)) }
+        let at = cursor()
+        w.hold = Vec2 { x: at.x.to_f32() - rect.x, y: at.y.to_f32() - rect.y }
+        w.mesh.resize(rect)
+    }
+    w.rect = rect
+    if !w.showing && rect == w.start {
+        w.mesh = Mesh.new(rect) // not moved yet
+        return w.grab.is_some()
+    }
+    let aim = w.place(rect, now, dt)
+    // Start from where the drag is by now, not with a kick from where it began.
+    if !w.showing { w.mesh = Mesh.new(aim) }
+    w.mesh.step(dt, aim, w.grab, MODES[app.mode])
+
+    if resized && !app.picture(w.hwnd, rect, now) { return false }
+    app.film.update(now)
+    if !app.stage.place(w.mesh) { return false }
+
+    if !w.showing {
+        // Just above the dragged window, but below always-on-top ones unless it is one itself.
+        let flags: u32 = 0x0010 | 0x0002 | 0x0001 | 0x0040
+        let _ = Win.SetWindowPos(app.stage.hwnd, -1, 0, 0, 0, 0, flags)
+        if Win.GetWindowLongPtrW(w.hwnd, -20) & 8 == 0 { let _ = Win.SetWindowPos(app.stage.hwnd, -2, 0, 0, 0, 0, flags) }
+        let _ = Win.DwmFlush()
+        w.showing = true
+        if !hide(w.hwnd) { return false }
+    }
+    w.grab.is_some() || !w.mesh.settled()
+}
+
+fn App.menu(mut app: App) needs { Win, Com } {
+    app.finish() // the menu blocks this thread, so nothing may be mid-wobble
+    let menu = Win.CreatePopupMenu()
+    if menu == 0 { return }
+    defer { let _ = Win.DestroyMenu(menu) }
+    let _ = Win.AppendMenuW(menu, 0, MENU_SETTINGS, wide("Settings"))
+    let _ = Win.AppendMenuW(menu, 0x800, 0, wide(""))
+    for i in 0..MODES.len() {
+        let _ = Win.AppendMenuW(menu, if i == app.mode { 8u32 } else { 0u32 }, MENU_MODE + i, wide(mode_name(i)))
+    }
+    let _ = Win.AppendMenuW(menu, 0x800, 0, wide(""))
+    let _ = Win.AppendMenuW(menu, 0, MENU_QUIT, wide("Quit"))
+    let p = cursor()
+    let _ = Win.SetForegroundWindow(app.main) // or the menu won't close on an outside click
+    let picked = Win.TrackPopupMenu(menu, 0x0102, p.x, p.y, 0, app.main, 0).to_u64()
+    if picked == MENU_SETTINGS { start_panel() }
+    if picked == MENU_QUIT { let _ = Win.PostThreadMessageW(Win.GetCurrentThreadId(), MSG_QUIT, 0, 0) }
+    if picked >= MENU_MODE && picked < MENU_MODE + MODES.len() {
+        app.mode = picked - MENU_MODE
+        save_mode(app.mode)
+        let panel = find_panel()
+        if panel != 0 { let _ = Win.InvalidateRect(panel, 0, 0) }
+    }
+}
+
+/// Adds or removes the icon by the clock. The layout is NOTIFYICONDATAW, 976 bytes.
+priv fn tray(main: u64, add: bool) needs { Win } {
+    let d: Vec<u8> = Vec.filled(976, 0u8)
+    d.put_u32_le(0, 976)
+    d.put_u64_le(8, main)
+    d.put_u32_le(16, 1)
+    d.put_u32_le(20, 1 | 2 | 4) // message, icon, tip
+    d.put_u32_le(24, MSG_TRAY)
+    d.put_u64_le(32, Win.LoadIconW(Win.GetModuleHandleW(0), 1))
+    let tip = wide("Blood FX")
+    for i in 0..tip.len() { d.put_u16_le(40 + i * 2, tip[i]) }
+    let _ = Win.Shell_NotifyIconW(if add { 0u32 } else { 2u32 }, d)
+}
+
+/// False when it is time to quit.
+fn App.handle(mut app: App, m: Msg) -> bool needs { Win, Com } {
+    if m.message == 0x0012 || m.message == MSG_QUIT { return false }
+    if m.hwnd != 0 {
+        let _ = Win.DispatchMessageW(m)
+        return true
+    }
+    if m.message == MSG_GRAB { app.grab(m.wparam) }
+    if m.message == MSG_RELEASE { app.release(m.wparam) }
+    if m.message == MSG_ADD_TRAY { tray(app.main, true) }
+    if m.message == MSG_TRAY && m.lparam == 0x0202 { start_panel() }
+    if m.message == MSG_TRAY && m.lparam == 0x0205 { app.menu() }
+    if m.message == MSG_RELOAD { app.mode = load_mode() }
+    true
+}
+
+fn App.run(mut app: App) needs { Win, Com } {
+    let m = Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0 }
+    while true {
+        if app.wobble.is_none() {
+            // Asleep until something is dragged.
+            if Win.GetMessageW(mut m, 0, 0, 0) <= 0 || !app.handle(m) { break }
+        }
+        let quit = false
+        while !quit && Win.PeekMessageW(mut m, 0, 0, 0, 1) != 0 { quit = !app.handle(m) }
+        if quit { break }
+        app.tick()
+    }
+    app.finish()
+}
+
+/// The hidden window of the running engine, or 0.
+pub fn find_engine() -> u64 needs { Win } { Win.FindWindowW(wide("Static"), wide(ENGINE_TITLE)) }
+
+/// Opened by the user, this is the settings window. The wobbling runs apart, with `--background`.
+pub fn main() {
+    let background = provide { std.sys.SystemEnv } { std.os.args_bytes().len() > 0 }
+    provide { std.Unsafe } { provide { Win, Com } {
+        let _ = Win.SetProcessDpiAwarenessContext(-4)
+        if !background {
+            if find_engine() == 0 { start_engine() }
+            return run_panel()
+        }
+        let _ = Win.CreateMutexW(0, 0, wide(ENGINE_LOCK))
+        if Win.GetLastError() == 183 { return } // already running
+        if !may_touch_windows() {
+            let text = "Windows won't let Blood FX move other windows from where it is now.\n\nRun Install.cmd in the project folder and start it from the Start menu instead."
+            let _ = Win.MessageBoxW(0, wide(text), wide("Blood FX"), 0x30)
+            return
+        }
+        show_all()
+
+        let class = wide("Static")
+        let popup: u32 = 0x8000_0000
+        let main = Win.CreateWindowExW(0x80, class, wide(ENGINE_TITLE), popup, 0, 0, 0, 0, 0, 0, 0, 0)
+        // Tool window, never active, click-through, see-through, and with no picture of its own.
+        let overlay = Win.CreateWindowExW(0x0828_00a0, class, wide("Blood FX overlay"), popup, 0, 0, 0, 0, 0, 0, 0, 0)
+        if main == 0 || overlay == 0 { return }
+        let proc = Win.wndproc_addr().raw().to_i64()
+        let _ = Win.SetWindowLongPtrW(main, -4, proc)
+        let _ = Win.SetWindowLongPtrW(overlay, -4, proc)
+        let .Some(film) = Film.open() else { return }
+        let .Some(stage) = Stage.open(overlay, film.window()) else {
+            let _ = Win.MessageBoxW(0, wide("This version of Windows can't show the wobble effect."), wide("Blood FX"), 0x30)
+            return
+        }
+        if Win.SetWinEventHook(EVENT_DRAG_START, EVENT_DRAG_END, 0, Win.on_event_addr(), 0, 0, 2) == 0 { return }
+
+        tray(main, true)
+        let app = App { main, stage: move stage, wobble: .None, mode: load_mode(), film: move film }
+        app.run()
+        tray(main, false)
+    } }
+}

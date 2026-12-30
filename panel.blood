@@ -1,0 +1,275 @@
+/// The Blood FX settings window. It runs in a process of its own, so dragging it wobbles it like
+/// any other window. The settings themselves live in the registry.
+namespace wobbly
+
+pub const VERSION: str = "1.0.0"
+priv const TITLE: str = "Blood FX"
+priv const WIDTH: f32 = 380.0
+priv const HEIGHT: f32 = 262.0
+
+// Things to click, from top to bottom.
+priv const MODE_1: u64 = 0 // and 1
+priv const AUTOSTART: u64 = 2
+priv const RESET: u64 = 3
+priv const ITEMS: u64 = 4
+priv const NONE: u64 = 99
+
+priv const BACK: u32 = 0x1a1617
+priv const CARD: u32 = 0x242020
+priv const LINE: u32 = 0x373031
+priv const HOVER: u32 = 0x2e2829
+priv const ACCENT: u32 = 0xe8475a
+priv const GREY: u32 = 0x5c5355
+priv const TEXT: u32 = 0xf6f1f2
+priv const SOFT: u32 = 0xaea3a6
+
+/// What the window remembers between messages.
+@derive(Copy)
+priv struct View {
+    last: u64
+    /// How far the switch has slid, 0..1.
+    knob: f32
+    hover: u64
+    focus: u64
+}
+
+/// Where an item is, before scaling for the monitor.
+priv fn item_rect(i: u64) -> Rect {
+    if i < AUTOSTART { return Rect { x: 16.0 + 177.0 * (i - MODE_1).to_f32(), y: 74.0, w: 171.0, h: 62.0 } }
+    if i == AUTOSTART { return Rect { x: 16.0, y: 148.0, w: 348.0, h: 56.0 } }
+    Rect { x: 292.0, y: 218.0, w: 72.0, h: 30.0 }
+}
+
+pub fn item_at(x: f32, y: f32) -> u64 {
+    for i in 0..ITEMS {
+        let r = item_rect(i)
+        if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return i }
+    }
+    NONE
+}
+
+priv fn knob_goal() -> f32 needs { Win } { if autostart() { 1.0 } else { 0.0 } }
+
+priv fn Art.toggle(mut a: Art, row: Rect, t: f32) {
+    let x: f32 = row.x + row.w - 54.0
+    let y: f32 = row.y + row.h / 2.0 - 11.0
+    a.fill(Rect { x, y, w: 42.0, h: 22.0 }, 11.0, mix(GREY, ACCENT, (t * 256.0).to_u32()))
+    a.fill(Rect { x: x + 3.0 + 20.0 * t, y: y + 3.0, w: 16.0, h: 16.0 }, 8.0, 0xffffff)
+}
+
+/// Writes one line of text, `y` being its middle, centred on `x` or starting there. Windows wants
+/// colours as 0xBBGGRR.
+priv fn write(dc: u64, a: Art, x: f32, y: f32, px: f32, weight: i32, color: u32, centred: bool, s: str) needs { Win } {
+    let k = a.scale
+    let font = Win.CreateFontW(0 - std.f32.round(px * k).to_i32(), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI"))
+    let old = Win.SelectObject(dc, font)
+    let _ = Win.SetTextColor(dc, (color & 0xff) << 16 | (color & 0xff00) | color >> 16)
+    let _ = Win.SetTextAlign(dc, if centred { 6u32 } else { 0u32 })
+    let _ = Win.TextOutW(dc, (x * k).to_i32(), ((y - px * 0.67) * k).to_i32(), wide(s), s.len().to_i32())
+    let _ = Win.SelectObject(dc, old)
+    let _ = Win.DeleteObject(font)
+}
+
+priv fn draw(hwnd: u64, v: View) needs { Win } {
+    let mode = load_mode()
+    let a = Art.new(WIDTH, HEIGHT, scale_of(hwnd), BACK)
+    let .Some(c) = Canvas.open(a.w, a.h) else { return }
+    defer c.close()
+    a.controls(v, mode)
+    Win.copy_in(c.bits, a.px, a.w * a.h * 4)
+    let _ = Win.SetBkMode(c.dc, 1)
+    write_all(c.dc, a, mode)
+    let _ = Win.GdiFlush()
+    let dc = Win.GetDC(hwnd)
+    let _ = Win.BitBlt(dc, 0, 0, a.w.to_i32(), a.h.to_i32(), c.dc, 0, 0, 0x00cc_0020)
+    let _ = Win.ReleaseDC(hwnd, dc)
+}
+
+priv fn Art.controls(mut a: Art, v: View, mode: u64) {
+    for i in 0..MODES.len() {
+        let picked = i == mode
+        let face = if picked { 0x40212au32 } else if v.hover == MODE_1 + i { HOVER } else { CARD }
+        a.frame(item_rect(MODE_1 + i), 10.0, if picked { ACCENT } else { LINE }, face)
+    }
+    a.frame(item_rect(AUTOSTART), 12.0, LINE, if v.hover == AUTOSTART { HOVER } else { CARD })
+    a.toggle(item_rect(AUTOSTART), v.knob)
+    a.frame(item_rect(RESET), 8.0, LINE, if v.hover == RESET { HOVER } else { CARD })
+    if v.focus < ITEMS {
+        let r = item_rect(v.focus)
+        // Four thin bars, so that what is inside stays visible.
+        a.fill(Rect { x: r.x - 2.0, y: r.y - 2.0, w: r.w + 4.0, h: 2.0 }, 1.0, TEXT)
+        a.fill(Rect { x: r.x - 2.0, y: r.y + r.h, w: r.w + 4.0, h: 2.0 }, 1.0, TEXT)
+        a.fill(Rect { x: r.x - 2.0, y: r.y - 2.0, w: 2.0, h: r.h + 4.0 }, 1.0, TEXT)
+        a.fill(Rect { x: r.x + r.w, y: r.y - 2.0, w: 2.0, h: r.h + 4.0 }, 1.0, TEXT)
+    }
+}
+
+/// The icon and all text.
+priv fn write_all(dc: u64, a: Art, mode: u64) needs { Win } {
+    let k = a.scale
+    let side = (40.0 * k).to_i32()
+    let icon = Win.LoadImageW(Win.GetModuleHandleW(0), 1, 1, side, side, 0)
+    let _ = Win.DrawIconEx(dc, (16.0 * k).to_i32(), (16.0 * k).to_i32(), icon, side, side, 0, 0, 3)
+    let _ = Win.DestroyIcon(icon)
+    write(dc, a, 68.0, 27.0, 17.0, 600, TEXT, false, TITLE)
+    write(dc, a, 68.0, 47.0, 12.5, 400, SOFT, false, "Drag any window, or this one, to try it")
+    for i in 0..MODES.len() {
+        let r = item_rect(MODE_1 + i)
+        write(dc, a, r.x + r.w / 2.0, r.y + 23.0, 15.0, 600, if i == mode { TEXT } else { SOFT }, true, mode_name(i))
+        write(dc, a, r.x + r.w / 2.0, r.y + 43.0, 12.0, 400, SOFT, true, mode_about(i))
+    }
+    let row = item_rect(AUTOSTART)
+    write(dc, a, row.x + 14.0, row.y + 20.0, 14.0, 400, TEXT, false, "Start with Windows")
+    write(dc, a, row.x + 14.0, row.y + 38.0, 12.0, 400, SOFT, false, "Runs quietly when you sign in")
+    let r = item_rect(RESET)
+    write(dc, a, 18.0, r.y + 15.0, 12.0, 400, SOFT, false, "Version $VERSION")
+    write(dc, a, r.x + r.w / 2.0, r.y + r.h / 2.0, 12.5, 400, TEXT, true, "Reset")
+}
+
+/// Slides the switch on. The timer only runs while there is something to slide.
+priv fn animate(hwnd: u64, mut v: View) needs { Win } {
+    let now = std.perf.now_ns()
+    let dt = std.f32.min((now - v.last).to_f32() / 1.0e9, 0.03)
+    v.last = now
+    let gap: f32 = knob_goal() - v.knob
+    v.knob += if std.f32.abs(gap) < 0.02 { gap } else { gap * std.f32.min(dt * 18.0, 1.0) }
+    if v.knob == knob_goal() { let _ = Win.KillTimer(hwnd, 1) }
+    draw(hwnd, v)
+}
+
+/// Clicks an item and has the wobbling part use the change.
+priv fn pick(hwnd: u64, item: u64) needs { Win } {
+    if item >= ITEMS { return }
+    if item < AUTOSTART { save_mode(item - MODE_1) }
+    if item == AUTOSTART { set_autostart(!autostart()) }
+    if item == RESET {
+        save_mode(0)
+        set_autostart(false)
+    }
+    let engine = find_engine()
+    if engine == 0 { start_engine() } else { let _ = Win.PostMessageW(engine, MSG_RELOAD, 0, 0) }
+    let _ = Win.SetTimer(hwnd, 1, 10, 0)
+    let _ = Win.InvalidateRect(hwnd, 0, 0)
+}
+
+priv fn key(hwnd: u64, mut v: View, code: u64) needs { Win } {
+    let back = code == 0x26 || code == 0x25 || (code == 0x09 && Win.GetKeyState(0x10) < 0)
+    if back || code == 0x28 || code == 0x27 || code == 0x09 {
+        v.focus = if v.focus >= ITEMS { MODE_1 } else if back { (v.focus + ITEMS - 1) % ITEMS } else { (v.focus + 1) % ITEMS }
+        let _ = Win.InvalidateRect(hwnd, 0, 0)
+    }
+    if code == 0x1b { let _ = Win.PostMessageW(hwnd, 0x0010, 0, 0) }
+    if code == 0x20 || code == 0x0d { pick(hwnd, v.focus) }
+}
+
+/// Sizes the window so that its inside is WIDTH by HEIGHT on this monitor.
+priv fn fit(hwnd: u64, center: bool) needs { Win } {
+    let k = scale_of(hwnd)
+    let b = Box4 { left: 0, top: 0, right: (WIDTH * k).to_i32(), bottom: (HEIGHT * k).to_i32() }
+    let _ = Win.AdjustWindowRectExForDpi(mut b, 0x00ca_0000, 0, 0, Win.GetDpiForWindow(hwnd))
+    let w = b.right - b.left
+    let h = b.bottom - b.top
+    let x = (Win.GetSystemMetrics(0) - w) / 2
+    let y = std.num.max((Win.GetSystemMetrics(1) - h) / 2, 0i32)
+    let _ = Win.SetWindowPos(hwnd, 0, x, y, w, h, if center { 0x0014u32 } else { 0x0016u32 })
+}
+
+/// The item under a mouse message's coordinates. They are negative left of or above the window.
+priv fn under(hwnd: u64, at: i64) -> u64 needs { Win } {
+    let k = scale_of(hwnd)
+    let x = at & 0xffff
+    let y = (at >> 16) & 0xffff
+    if x >= 0x8000 || y >= 0x8000 { return NONE }
+    item_at(x.to_f32() / k, y.to_f32() / k)
+}
+
+/// True if the message was dealt with.
+priv fn View.handle(mut v: View, hwnd: u64, message: u32, wparam: u64, lparam: i64) -> bool needs { Win } {
+    if message == 0x000f { // WM_PAINT
+        let _ = Win.ValidateRect(hwnd, 0)
+        draw(hwnd, v)
+        return true
+    }
+    if message == 0x0113 { // WM_TIMER
+        animate(hwnd, mut v)
+        return true
+    }
+    if message == 0x0201 || message == 0x0203 { // WM_LBUTTONDOWN, WM_LBUTTONDBLCLK
+        v.focus = NONE
+        pick(hwnd, under(hwnd, lparam))
+        return true
+    }
+    if message == 0x0200 || message == 0x02a3 { // WM_MOUSEMOVE, WM_MOUSELEAVE
+        let over = if message == 0x0200 { under(hwnd, lparam) } else { NONE }
+        if over != v.hover {
+            v.hover = over
+            let _ = Win.InvalidateRect(hwnd, 0, 0)
+        }
+        if message == 0x0200 {
+            let _ = Win.SetCursor(Win.LoadCursorW(0, if over == NONE { 32512u64 } else { 32649u64 }))
+            let _ = Win.TrackMouseEvent(Track { size: 24, flags: 2, hwnd, time: 0 })
+        }
+        return true
+    }
+    if message == 0x0020 { return lparam & 0xffff == 1 } // WM_SETCURSOR: done above
+    if message == 0x0100 { // WM_KEYDOWN
+        key(hwnd, mut v, wparam)
+        return true
+    }
+    if message == 0x02e0 { // WM_DPICHANGED
+        fit(hwnd, false)
+        let _ = Win.InvalidateRect(hwnd, 0, 0)
+        return true
+    }
+    false
+}
+
+@c_fn("wobbly_panelproc")
+pub fn panelproc(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { std.Unsafe } { provide { Win } {
+        if message == 0x0002 { // WM_DESTROY
+            Win.PostQuitMessage(0)
+            return 0
+        }
+        if message == 0x0014 { return 1 } // WM_ERASEBKGND: draw covers everything
+        let memory = Win.GetWindowLongPtrW(hwnd, -21).to_u64()
+        if memory != 0 {
+            let place = std.ffi.MutPtr.from_raw<View>(memory)
+            let v = place.read()
+            let done = v.handle(hwnd, message, wparam, lparam)
+            place.write(v)
+            if done { return 0 }
+        }
+        Win.DefWindowProcW(hwnd, message, wparam, lparam)
+    } }
+}
+
+pub fn find_panel() -> u64 needs { Win } { Win.FindWindowW(wide("Static"), wide(TITLE)) }
+
+/// Shows the settings and returns once they are closed.
+pub fn run_panel() needs { Win, std.Unsafe } {
+    let open = find_panel()
+    if open != 0 {
+        let _ = Win.ShowWindow(open, 9)
+        let _ = Win.SetForegroundWindow(open)
+        return
+    }
+    let hwnd = Win.CreateWindowExW(0, wide("Static"), wide(TITLE), 0x00ca_0000, 0, 0, 0, 0, 0, 0, 0, 0)
+    let memory = Win.LocalAlloc(0x40, std.mem.size_of<View>())
+    if hwnd == 0 || memory == 0 { return }
+    std.ffi.MutPtr.from_raw<View>(memory).write(View {
+        last: std.perf.now_ns(), knob: knob_goal(), hover: NONE, focus: NONE,
+    })
+    let _ = Win.SetWindowLongPtrW(hwnd, -21, memory.to_i64())
+    let _ = Win.SetWindowLongPtrW(hwnd, -4, Win.panelproc_addr().raw().to_i64())
+    let icon = Win.LoadIconW(Win.GetModuleHandleW(0), 1).to_i64()
+    let _ = Win.SendMessageW(hwnd, 0x0080, 0, icon)
+    let _ = Win.SendMessageW(hwnd, 0x0080, 1, icon)
+    let _ = Win.dwm_set_u32(hwnd, 20, [1u32], 4) // dark title bar
+    let _ = Win.dwm_set_u32(hwnd, 35, [0x17161au32], 4) // in the same colour as the rest, 0xBBGGRR
+    fit(hwnd, true)
+    let _ = Win.ShowWindow(hwnd, 5)
+    let _ = Win.SetForegroundWindow(hwnd)
+    let m = Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, x: 0, y: 0 }
+    while Win.GetMessageW(mut m, 0, 0, 0) > 0 { let _ = Win.DispatchMessageW(m) }
+}

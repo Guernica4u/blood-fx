@@ -1,0 +1,73 @@
+/// Makes the real window see-through while its wobbly stand-in is on screen. The window's original
+/// state is stored on the window itself, so if this app is ever killed mid-wobble, the next start
+/// can still bring the window back.
+namespace wobbly
+
+priv const TAG: str = "WobblyWindows.Hidden"
+priv const WAS_LAYERED: u64 = 0x1_0000
+priv const HAD_ALPHA: u64 = 0x2_0000
+priv const TAGGED: u64 = 0x4_0000
+
+priv const GWL_EXSTYLE: i32 = -20
+priv const WS_EX_LAYERED: i64 = 0x8_0000
+priv const LWA_COLORKEY: u32 = 1
+priv const LWA_ALPHA: u32 = 2
+
+/// False when Windows won't let us, e.g. for apps running as administrator.
+pub fn hide(hwnd: u64) -> bool needs { Win } {
+    let ex = Win.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    let state = TAGGED
+    if ex & WS_EX_LAYERED != 0 {
+        let key: u32 = 0
+        let alpha: u8 = 255
+        let flags: u32 = 0
+        // Windows that paint their own transparency or use a colour key can't be put back exactly.
+        if Win.GetLayeredWindowAttributes(hwnd, mut key, mut alpha, mut flags) == 0 { return false }
+        if flags & LWA_COLORKEY != 0 { return false }
+        state = state | WAS_LAYERED | alpha.to_u64()
+        if flags & LWA_ALPHA != 0 { state = state | HAD_ALPHA }
+    }
+    if Win.SetPropW(hwnd, wide(TAG), state) == 0 { return false }
+    let _ = Win.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED)
+    // 1 rather than 0: invisible to the eye, but clicks still land on the window.
+    if Win.SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA) == 0 {
+        show(hwnd)
+        return false
+    }
+    true
+}
+
+/// Puts a window back as it was. Does nothing to windows we never hid.
+pub fn show(hwnd: u64) needs { Win } {
+    let state = Win.GetPropW(hwnd, wide(TAG))
+    if state & TAGGED == 0 { return }
+    let alpha: u8 = if state & HAD_ALPHA != 0 { (state & 255).to_u8() } else { 255 }
+    let _ = Win.SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)
+    if state & WAS_LAYERED == 0 {
+        let ex = Win.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        let _ = Win.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED)
+    }
+    let _ = Win.RemovePropW(hwnd, wide(TAG))
+}
+
+/// Rescues every window a killed instance left see-through.
+pub fn show_all() needs { Win } {
+    let hwnd = Win.GetTopWindow(0)
+    let seen: u64 = 0
+    while hwnd != 0 && seen < 20_000 {
+        show(hwnd)
+        hwnd = Win.GetWindow(hwnd, 2)
+        seen += 1
+    }
+}
+
+/// Whether Windows lets us change other apps' windows at all. It doesn't when this .exe sits in a
+/// folder labelled low-integrity, as sandboxing tools do.
+pub fn may_touch_windows() -> bool needs { Win } {
+    let shell = Win.GetShellWindow()
+    if shell == 0 { return true }
+    let probe = wide("WobblyWindows.Probe")
+    if Win.SetPropW(shell, probe, 1) == 0 { return false }
+    let _ = Win.RemovePropW(shell, probe)
+    true
+}

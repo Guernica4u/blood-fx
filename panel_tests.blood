@@ -1,0 +1,10 @@
+namespace wobbly
+
+test "every item can be clicked and none overlap" {
+    for i in 0..4u64 {
+        let r = item_rect(i)
+        assert item_at(r.x + 1.0, r.y + 1.0) == i
+        assert item_at(r.x + r.w - 1.0, r.y + r.h - 1.0) == i
+    }
+    assert item_at(2.0, 2.0) == NONE
+}

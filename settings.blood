@@ -1,0 +1,50 @@
+/// The two things the user can set, remembered in their part of the registry.
+namespace wobbly
+
+priv const HKCU: u64 = 0xffff_ffff_8000_0001
+priv const APP_KEY: str = "Software\\WobblyWindows"
+priv const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+priv const RUN_NAME: str = "WobblyWindows"
+
+/// Which of MODES is on.
+pub fn load_mode() -> u64 needs { Win } {
+    let v: u32 = 0
+    let size: u32 = 4
+    let rc = Win.reg_get_u32(HKCU, wide(APP_KEY), wide("Mode"), 0x10, 0, mut v, mut size)
+    if rc == 0 && v.to_u64() < MODES.len() { v.to_u64() } else { 0 }
+}
+
+pub fn save_mode(mode: u64) needs { Win } {
+    let _ = Win.reg_set_u32(HKCU, wide(APP_KEY), wide("Mode"), 4, [mode.to_u32()], 4)
+}
+
+/// Where this .exe is, zero-ended.
+priv fn own_path() -> Vec<u16> needs { Win } {
+    let path: Vec<u16> = Vec.filled(1024, 0u16)
+    let n = Win.GetModuleFileNameW(0, mut path.view_of_mut(), 1023).to_u64()
+    path.truncate(n + 1)
+    path
+}
+
+/// Starts the part that does the wobbling, in a process without a settings window.
+pub fn start_engine() needs { Win } { let _ = Win.ShellExecuteW(0, 0, own_path(), wide("--background"), 0, 1) }
+
+pub fn start_panel() needs { Win } { let _ = Win.ShellExecuteW(0, 0, own_path(), wide(""), 0, 1) }
+
+/// Off unless the user turns it on.
+pub fn autostart() -> bool needs { Win } {
+    Win.reg_exists(HKCU, wide(RUN_KEY), wide(RUN_NAME), 2, 0, 0, 0) == 0
+}
+
+pub fn set_autostart(on: bool) needs { Win } {
+    if !on {
+        let _ = Win.reg_delete(HKCU, wide(RUN_KEY), wide(RUN_NAME))
+        return
+    }
+    let path = own_path()
+    let cmd: Vec<u16> = [34] // quotes
+    for i in 0..path.len() - 1 { cmd.push(path[i]) }
+    cmd.push(34)
+    for c in wide(" --background") { cmd.push(c) }
+    let _ = Win.reg_set_text(HKCU, wide(RUN_KEY), wide(RUN_NAME), 1, cmd, (cmd.len() * 2).to_u32())
+}

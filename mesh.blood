@@ -1,0 +1,187 @@
+/// The jelly: a 4x4 lattice of masses joined by springs. The lattice points are the control
+/// points of a Bezier surface, and that surface is what gets drawn.
+namespace wobbly
+
+pub const POINTS: u64 = 16
+priv const SUBSTEP: f32 = 0.001
+
+@derive(Copy, Eq, Show)
+pub struct Rect { x: f32, y: f32, w: f32, h: f32 }
+
+@derive(Copy, Show)
+pub struct Vec2 { x: f32, y: f32 }
+
+/// How a window moves. `spring` joins neighbouring points, `home` pulls every point to where the
+/// real window is, `damping` slows it all down.
+@derive(Copy)
+pub struct Mode { spring: f32, home: f32, damping: f32 }
+
+pub const MODES: [Mode; 2] = [
+    Mode { spring: 1300.0, home: 120.0, damping: 12.0 }, // Wobbly
+    Mode { spring: 650.0, home: 85.0, damping: 8.5 },    // Jelly
+]
+
+pub fn mode_name(i: u64) -> str { if i == 0 { "Wobbly" } else { "Jelly" } }
+
+pub fn mode_about(i: u64) -> str { if i == 0 { "Classic bounce" } else { "Extra loose" } }
+
+@derive(Copy)
+pub struct Mesh {
+    pos: [Vec2; 16]
+    vel: [Vec2; 16]
+    rect: Rect
+    /// The holding hand's speed, smoothed: mice report whole pixels at uneven times.
+    hand: Vec2
+}
+
+priv fn home_of(r: Rect, i: u64) -> Vec2 {
+    Vec2 { x: r.x + r.w * (i % 4).to_f32() / 3.0, y: r.y + r.h * (i / 4).to_f32() / 3.0 }
+}
+
+priv fn bernstein(t: f32) -> [f32; 4] {
+    let s: f32 = 1.0 - t
+    [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t]
+}
+
+priv fn weights(u: f32, v: f32) -> [f32; 16] {
+    let bu = bernstein(u)
+    let bv = bernstein(v)
+    let out: [f32; 16] = [0.0; 16]
+    for i in 0..POINTS { out[i] = bu[i % 4] * bv[i / 4] }
+    out
+}
+
+priv fn blend(w: [f32; 16], pts: [Vec2; 16]) -> Vec2 {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for i in 0..POINTS {
+        x += w[i] * pts[i].x
+        y += w[i] * pts[i].y
+    }
+    Vec2 { x, y }
+}
+
+pub fn Mesh.new(rect: Rect) -> Mesh {
+    let pos: [Vec2; 16] = [Vec2 { x: 0.0, y: 0.0 }; 16]
+    for i in 0..POINTS { pos[i] = home_of(rect, i) }
+    Mesh { pos, vel: [Vec2 { x: 0.0, y: 0.0 }; 16], rect, hand: Vec2 { x: 0.0, y: 0.0 } }
+}
+
+/// Advances by `dt` seconds while the real window goes to `rect`. `grab` is the held point in
+/// window coordinates (0..1); it stays glued to the real window.
+pub fn Mesh.step(mut m: Mesh, dt: f32, rect: Rect, grab: Option<Vec2>, mode: Mode) {
+    let steps = std.f32.max(std.f32.ceil(dt / SUBSTEP), 1.0)
+    let h: f32 = dt / steps
+    let from = m.rect
+    let gx: f32 = rect.w / 3.0
+    let gy: f32 = rect.h / 3.0
+    let held = grab.is_some()
+    let g = grab ?? Vec2 { x: 0.0, y: 0.0 }
+    let w = weights(g.x, g.y)
+    let norm: f32 = 0.0
+    for i in 0..POINTS { norm += w[i] * w[i] }
+    let a = Vec2 { x: from.x + from.w * g.x, y: from.y + from.h * g.y }
+    let b = Vec2 { x: rect.x + rect.w * g.x, y: rect.y + rect.h * g.y }
+    m.follow(a, b, dt)
+
+    for s in 1..=steps.to_u64() {
+        let old = m.pos
+        for i in 0..POINTS {
+            let c = i % 4
+            let r = i / 4
+            let p = old[i]
+            let t = home_of(rect, i)
+            let fx: f32 = mode.home * (t.x - p.x) - mode.damping * m.vel[i].x
+            let fy: f32 = mode.home * (t.y - p.y) - mode.damping * m.vel[i].y
+            for (there, j, rx, ry) in [(c > 0, (i + 15) % 16, 0.0 - gx, 0.0f32), (c < 3, (i + 1) % 16, gx, 0.0f32), (r > 0, (i + 12) % 16, 0.0f32, 0.0 - gy), (r < 3, (i + 4) % 16, 0.0f32, gy)] {
+                if !there { continue }
+                let dx: f32 = old[j].x - p.x - rx
+                let dy: f32 = old[j].y - p.y - ry
+                // Stiffer the further it is stretched, so that hard flicks end softly.
+                let e: f32 = (dx * dx + dy * dy) / (rx * rx + ry * ry)
+                let k: f32 = mode.spring * (1.0 + 2.0 * e)
+                fx += k * dx
+                fy += k * dy
+            }
+            let vx: f32 = m.vel[i].x + fx * h
+            let vy: f32 = m.vel[i].y + fy * h
+            m.vel[i] = Vec2 { x: vx, y: vy }
+            m.pos[i] = Vec2 { x: p.x + vx * h, y: p.y + vy * h }
+        }
+        m.limit(gx, gy)
+        m.limit(gx, gy) // twice, as mending one pair can strain the next
+        if held {
+            // Smallest nudge of all points that puts the surface back under the cursor.
+            let p = blend(w, m.pos)
+            let v = blend(w, m.vel)
+            let t: f32 = s.to_f32() / steps
+            let dx: f32 = (a.x + (b.x - a.x) * t - p.x) / norm
+            let dy: f32 = (a.y + (b.y - a.y) * t - p.y) / norm
+            let dvx: f32 = (m.hand.x - v.x) / norm
+            let dvy: f32 = (m.hand.y - v.y) / norm
+            for i in 0..POINTS {
+                m.pos[i] = Vec2 { x: m.pos[i].x + dx * w[i], y: m.pos[i].y + dy * w[i] }
+                m.vel[i] = Vec2 { x: m.vel[i].x + dvx * w[i], y: m.vel[i].y + dvy * w[i] }
+            }
+        }
+    }
+    m.rect = rect
+}
+
+priv fn Mesh.follow(mut m: Mesh, from: Vec2, to: Vec2, dt: f32) {
+    let k: f32 = dt / (dt + 0.012)
+    m.hand = Vec2 { x: m.hand.x + ((to.x - from.x) / dt - m.hand.x) * k, y: m.hand.y + ((to.y - from.y) / dt - m.hand.y) * k }
+}
+
+/// Keeps neighbours from passing, crowding or shearing past each other, however wild the shaking.
+/// Without this the sheet folds, and a folded tile can end up stretched across the whole screen.
+priv fn Mesh.limit(mut m: Mesh, gx: f32, gy: f32) {
+    for i in 0..POINTS {
+        if i % 4 < 3 {
+            let dx: f32 = m.pos[i + 1].x - m.pos[i].x
+            let dy: f32 = m.pos[i + 1].y - m.pos[i].y
+            let x = std.f32.clamp(dx, gx * 0.45, gx * 1.5)
+            m.part(i, i + 1, x - dx, std.f32.clamp(dy, x * -0.75, x * 0.75) - dy)
+        }
+        if i < 12 {
+            let dx: f32 = m.pos[i + 4].x - m.pos[i].x
+            let dy: f32 = m.pos[i + 4].y - m.pos[i].y
+            let y = std.f32.clamp(dy, gy * 0.45, gy * 1.5)
+            m.part(i, i + 4, std.f32.clamp(dx, y * -0.75, y * 0.75) - dx, y - dy)
+        }
+    }
+}
+
+/// Pushes two points apart by (x, y) and stops them moving relative to each other.
+priv fn Mesh.part(mut m: Mesh, i: u64, j: u64, x: f32, y: f32) {
+    if x == 0.0 && y == 0.0 { return }
+    m.pos[i] = Vec2 { x: m.pos[i].x - x / 2.0, y: m.pos[i].y - y / 2.0 }
+    m.pos[j] = Vec2 { x: m.pos[j].x + x / 2.0, y: m.pos[j].y + y / 2.0 }
+    let v = Vec2 { x: (m.vel[i].x + m.vel[j].x) / 2.0, y: (m.vel[i].y + m.vel[j].y) / 2.0 }
+    m.vel[i] = v
+    m.vel[j] = v
+}
+
+/// The window changed size at once (snapped, maximised, pulled loose). Stretching all the way from
+/// the old size would fold the sheet over itself, so only a little of the difference is kept.
+pub fn Mesh.resize(mut m: Mesh, rect: Rect) {
+    for i in 0..POINTS {
+        let h = home_of(rect, i)
+        m.pos[i] = Vec2 { x: h.x + (m.pos[i].x - h.x) * 0.15, y: h.y + (m.pos[i].y - h.y) * 0.15 }
+        m.vel[i] = Vec2 { x: 0.0, y: 0.0 }
+    }
+    m.hand = Vec2 { x: 0.0, y: 0.0 }
+    m.rect = rect
+}
+
+pub fn Mesh.settled(m: Mesh) -> bool {
+    for i in 0..POINTS {
+        let h = home_of(m.rect, i)
+        if std.f32.abs(m.pos[i].x - h.x) > 0.4 || std.f32.abs(m.pos[i].y - h.y) > 0.4 { return false }
+        if std.f32.abs(m.vel[i].x) > 6.0 || std.f32.abs(m.vel[i].y) > 6.0 { return false }
+    }
+    true
+}
+
+/// Screen position of window coordinate (u, v).
+pub fn Mesh.point(m: Mesh, u: f32, v: f32) -> Vec2 { blend(weights(u, v), m.pos) }

@@ -1,0 +1,58 @@
+/// Shakes windows about the way a hand does and looks for torn or flung-away pieces.
+namespace wobbly
+
+/// How far the worst tile corner gets from the cursor, and how close the worst tile comes to
+/// tearing: the compositor divides by this number, so near 0 a tile shoots across the screen.
+@derive(Copy, Show)
+priv struct Worst { far: f32, thin: f32 }
+
+/// Circles the cursor for 3 s, with the uneven timing of a real screen, then lets go.
+priv fn shake(mode: Mode, size: Vec2, grab: Vec2, radius: f32, hz: f32) -> Worst {
+    let r = Rect { x: 1000.0, y: 500.0, w: size.x, h: size.y }
+    let m = Mesh.new(r)
+    let out = Worst { far: 0.0, thin: 1.0 }
+    let t: f32 = 0.0
+    let i: u64 = 0
+    while t < 4.0 {
+        let dt: f32 = [0.005f32, 0.005, 0.0005, 0.0095, 0.005, 0.02, 0.0005, 0.004][i % 8]
+        i += 1
+        t += dt
+        let held = t < 3.0
+        if held {
+            // Mice report whole pixels.
+            r.x = std.f32.round(1000.0 + radius * std.f32.sin(t * hz * 6.2831853))
+            r.y = std.f32.round(500.0 - radius * std.f32.cos(t * hz * 6.2831853))
+        }
+        m.step(dt, r, if held { .Some(grab) } else { .None }, mode)
+        let hand = Vec2 { x: r.x + r.w * grab.x, y: r.y + r.h * grab.y }
+        for j in 0..TILES { for k in 0..TILES {
+            let n = TILES.to_f32()
+            let u0: f32 = k.to_f32() / n
+            let v0: f32 = j.to_f32() / n
+            let u1: f32 = (k + 1).to_f32() / n
+            let v1: f32 = (j + 1).to_f32() / n
+            let a = m.point(u0, v0)
+            let q = warp(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, a, m.point(u1, v0), m.point(u1, v1), m.point(u0, v1), 0.0, 0.0)
+            out.far = std.f32.max(out.far, std.f32.hypot(a.x - hand.x, a.y - hand.y))
+            out.thin = std.f32.min(out.thin, std.f32.min(q[15] + q[3], std.f32.min(q[15] + q[7], q[15] + q[3] + q[7])))
+        } }
+    }
+    out
+}
+
+test "no speed of shaking tears a window or throws pieces of it away" {
+    for size in [Vec2 { x: 500.0, y: 350.0 }, Vec2 { x: 1400.0, y: 900.0 }, Vec2 { x: 2400.0, y: 500.0 }] {
+        for grab in [Vec2 { x: 0.5, y: 0.02 }, Vec2 { x: 0.05, y: 0.02 }, Vec2 { x: 0.9, y: 0.5 }] {
+            for k in 0..MODES.len() {
+                for (radius, hz) in [(60.0f32, 1.0f32), (150.0f32, 2.0f32), (300.0f32, 3.0f32), (500.0f32, 5.0f32)] {
+                    let x = shake(MODES[k], size, grab, radius, hz)
+                    let most: f32 = std.f32.hypot(size.x, size.y) * 1.8 + 60.0
+                    if x.thin < 0.25 || x.far > most { dbg((k, radius, hz))
+                        dbg((size, grab, x)) }
+                    assert x.thin >= 0.25
+                    assert x.far <= most
+                }
+            }
+        }
+    }
+}

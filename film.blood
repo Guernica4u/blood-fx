@@ -1,0 +1,153 @@
+/// The picture of the window that gets bent. All tiles share this one picture, which is what keeps
+/// the motion smooth. Taking a new one can cost several frames, so that happens on a thread of its
+/// own, often while the window's contents move and seldom while they don't.
+namespace wobbly
+
+priv const OFTEN: u64 = 50_000_000
+priv const SELDOM: u64 = 250_000_000
+
+/// What the picture thread works on. Lives in memory from Windows, as both threads use it.
+@repr(C) @derive(Copy)
+struct Job {
+    hwnd: u64
+    /// The hidden window whose surface the compositor shows.
+    screen: u64
+    dc: u64
+    bits: u64
+    /// Pixels per row in `bits`, and which part of them is the visible window.
+    row: u64
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+    radius: f32
+    /// A sum over the last picture, to tell whether the next one differs.
+    sum: u64
+    ok: u64
+}
+
+pub struct Film {
+    priv screen: u64
+    priv canvas: Option<Canvas>
+    priv job: u64
+    priv thread: u64
+    priv sum: u64
+    priv next: u64
+}
+
+/// Makes the hidden window that will hold the picture.
+pub fn Film.open() -> Option<Film> needs { Win } {
+    let screen = Win.CreateWindowExW(0x0808_00a0, wide("Static"), wide("Blood FX picture"), 0x8000_0000, 0, 0, 0, 0, 0, 0, 0, 0)
+    if screen == 0 { return .None }
+    let _ = Win.SetWindowLongPtrW(screen, -4, Win.wndproc_addr().raw().to_i64()) // so that asking it to close quits the app
+    let _ = Win.dwm_set_u32(screen, 13, [1u32], 4) // cloaked: exists, but never on screen
+    let _ = Win.ShowWindow(screen, 4)
+    .Some(Film { screen, canvas: .None, job: 0, thread: 0, sum: 0, next: 0 })
+}
+
+pub fn Film.window(f: Film) -> u64 { f.screen }
+
+/// Takes the first picture of a window and waits for it. False if there is none to be had.
+pub fn Film.load(mut f: Film, hwnd: u64, r: Rect, radius: f32, now: u64) -> bool needs { Win } {
+    f.unload()
+    let full = Box4 { left: 0, top: 0, right: 0, bottom: 0 }
+    if Win.GetWindowRect(hwnd, mut full) == 0 || full.right <= full.left || full.bottom <= full.top { return false }
+    let row = (full.right - full.left).to_u64()
+    let rows = (full.bottom - full.top).to_u64()
+    let x = std.num.max(r.x.to_i32() - full.left, 0i32).to_u64()
+    let y = std.num.max(r.y.to_i32() - full.top, 0i32).to_u64()
+    let w = r.w.to_u64()
+    let h = r.h.to_u64()
+    if x + w > row || y + h > rows { return false }
+    let .Some(c) = Canvas.open(row, rows) else { return false }
+    f.canvas = .Some(c)
+    f.job = Win.LocalAlloc(0x40, std.mem.size_of<Job>())
+    if f.job == 0 { return false }
+    Win.put_job(f.job, Job { hwnd, screen: f.screen, dc: c.dc, bits: c.bits, row, x, y, w, h, radius, sum: 0, ok: 0 }, std.mem.size_of<Job>())
+    f.sum = 0
+    f.start()
+    if f.thread == 0 || Win.WaitForSingleObject(f.thread, 500) != 0 { return false }
+    let ok = f.collect(now)
+    f.next = now // the app may not have painted a new size yet, so look again at once
+    ok
+}
+
+priv fn Film.start(mut f: Film) needs { Win } { f.thread = Win.CreateThread(0, 0, Win.take_shot_addr(), f.job, 0, 0) }
+
+/// Ends a finished thread. False if it got no picture.
+priv fn Film.collect(mut f: Film, now: u64) -> bool needs { Win } {
+    let _ = Win.CloseHandle(f.thread)
+    f.thread = 0
+    let j = Job { hwnd: 0, screen: 0, dc: 0, bits: 0, row: 0, x: 0, y: 0, w: 0, h: 0, radius: 0.0, sum: 0, ok: 0 }
+    Win.get_job(mut j, f.job, std.mem.size_of<Job>())
+    f.next = now + if j.sum != f.sum { OFTEN } else { SELDOM }
+    f.sum = j.sum
+    j.ok != 0
+}
+
+/// Keeps the picture current without ever waiting.
+pub fn Film.update(mut f: Film, now: u64) needs { Win } {
+    if f.thread != 0 {
+        if Win.WaitForSingleObject(f.thread, 0) != 0 { return }
+        let _ = f.collect(now)
+    }
+    if f.job != 0 && now >= f.next { f.start() }
+}
+
+pub fn Film.unload(mut f: Film) needs { Win } {
+    // A hung app can hold the thread up. Better to lose a little memory than to free it under it.
+    let free = f.thread == 0 || Win.WaitForSingleObject(f.thread, 500) == 0
+    if f.thread != 0 { let _ = Win.CloseHandle(f.thread) }
+    if free {
+        if f.job != 0 { let _ = Win.LocalFree(f.job) }
+        if f.canvas is .Some(c) { c.close() }
+    }
+    f.thread = 0
+    f.job = 0
+    f.canvas = .None
+}
+
+@c_fn("wobbly_take_shot")
+pub fn take_shot(job: u64) -> u32 {
+    provide { std.Unsafe } { provide { Win } {
+        let place = std.ffi.MutPtr.from_raw<Job>(job)
+        let j = place.read()
+        j.ok = if Win.PrintWindow(j.hwnd, j.dc, 2) != 0 { 1u64 } else { 0u64 }
+        let _ = Win.GdiFlush()
+        if j.ok != 0 {
+            let sum = finish_picture(j)
+            if sum != j.sum {
+                let size = Point { x: j.w.to_i32(), y: j.h.to_i32() }
+                let from = Point { x: j.x.to_i32(), y: j.y.to_i32() }
+                let blend = Blend { op: 0, flags: 0, alpha: 255, format: 1 }
+                if Win.UpdateLayeredWindow(j.screen, 0, Point { x: 0, y: 0 }, size, j.dc, from, 0, blend, 2) == 0 { j.ok = 0 }
+            }
+            j.sum = sum
+        }
+        place.write(j)
+        0u32
+    } }
+}
+
+/// Makes the picture solid with round corners, as Windows leaves both out. Returns its sum.
+@overflow(wrap)
+priv fn finish_picture(j: Job) -> u64 needs { std.Unsafe } {
+    let sum: u64 = 1
+    let r = std.f32.ceil(j.radius).to_u64()
+    for y in 0..j.h {
+        let line = std.ffi.MutPtr.from_raw<u32>(j.bits + ((y + j.y) * j.row + j.x) * 4)
+        for x in 0..j.w {
+            let c = line.read_at(x)
+            sum = sum * 31 + c.to_u64()
+            line.write_at(x, c | 0xff00_0000u32)
+        }
+        if y >= r && y + r < j.h { continue }
+        for i in 0..r * 2 {
+            let x = if i < r { i } else { j.w - 1 - (i - r) }
+            let far = outside(x.to_f32() + 0.5, y.to_f32() + 0.5, j.w.to_f32(), j.h.to_f32(), j.radius)
+            let cover = std.f32.clamp(0.5 - far, 0.0, 1.0)
+            line.write_at(x, mix(0, line.read_at(x), (cover * 256.0).to_u32()))
+        }
+    }
+    sum | 1
+}

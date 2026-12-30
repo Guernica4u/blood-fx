@@ -1,0 +1,66 @@
+/// The drawing that the settings window and the picture's corners need.
+namespace wobbly
+
+/// `a` to `b` by `f`/256, all four channels at once.
+@overflow(wrap)
+fn mix(a: u32, b: u32, f: u32) -> u32 {
+    let g: u32 = 256u32 - f
+    let rb: u32 = (((a & 0x00ff_00ffu32) * g + (b & 0x00ff_00ffu32) * f) >> 8) & 0x00ff_00ffu32
+    let ag: u32 = (((a >> 8) & 0x00ff_00ffu32) * g + ((b >> 8) & 0x00ff_00ffu32) * f) & 0xff00_ff00u32
+    rb | ag
+}
+
+/// Distance from the edge of a box with rounded corners; negative inside.
+fn outside(u: f32, v: f32, w: f32, h: f32, r: f32) -> f32 {
+    let qx: f32 = std.f32.abs(u - w / 2.0) - w / 2.0 + r
+    let qy: f32 = std.f32.abs(v - h / 2.0) - h / 2.0 + r
+    if qx <= 0.0 || qy <= 0.0 { return std.f32.max(qx, qy) - r }
+    std.f32.sqrt(qx * qx + qy * qy) - r
+}
+
+/// A picture whose coordinates are `scale` pixels each.
+pub struct Art { px: Vec<u32>, w: u64, h: u64, scale: f32 }
+
+pub fn Art.new(width: f32, height: f32, scale: f32, back: u32) -> Art {
+    let w = (width * scale).to_u64()
+    let h = (height * scale).to_u64()
+    Art { px: Vec.filled(w * h, back), w, h, scale }
+}
+
+/// Clips a stretch of pixels to 0..size.
+priv fn clip(from: f32, to: f32, size: u64) -> (u64, u64) {
+    let a = std.f32.clamp(std.f32.floor(from), 0.0, size.to_f32()).to_u64()
+    let b = std.f32.clamp(std.f32.ceil(to), 0.0, size.to_f32()).to_u64()
+    (a, std.num.max(a, b))
+}
+
+/// A filled box with smooth round corners.
+pub fn Art.fill(mut a: Art, r: Rect, radius: f32, color: u32) {
+    let k = a.scale
+    let w: f32 = r.w * k
+    let h: f32 = r.h * k
+    let left: f32 = r.x * k
+    let top: f32 = r.y * k
+    let (x0, x1) = clip(left, left + w, a.w)
+    let (y0, y1) = clip(top, top + h, a.h)
+    for y in y0..y1 {
+        // Everything but the rim is plain colour.
+        let in_y = std.f32.min(y.to_f32() + 0.5 - top, top + h - y.to_f32() - 0.5)
+        let rim: f32 = if in_y > radius * k + 1.0 { 1.0 } else { radius * k + 1.0 }
+        let (s0, s1) = if in_y > 1.0 { clip(left + rim + 1.0, left + w - rim - 1.0, a.w) } else { (0u64, 0u64) }
+        for x in s0..s1 { a.px[y * a.w + x] = color }
+        for x in x0..x1 {
+            if x >= s0 && x < s1 { continue }
+            let far = outside(x.to_f32() + 0.5 - left, y.to_f32() + 0.5 - top, w, h, radius * k)
+            let cover = std.f32.clamp(0.5 - far, 0.0, 1.0)
+            let at = y * a.w + x
+            a.px[at] = mix(a.px[at], color, (cover * 256.0).to_u32())
+        }
+    }
+}
+
+/// A box with an outline.
+pub fn Art.frame(mut a: Art, r: Rect, radius: f32, line: u32, face: u32) {
+    a.fill(r, radius, line)
+    a.fill(Rect { x: r.x + 1.0, y: r.y + 1.0, w: r.w - 2.0, h: r.h - 2.0 }, radius - 1.0, face)
+}

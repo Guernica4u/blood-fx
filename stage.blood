@@ -1,0 +1,186 @@
+/// Shows the bent picture without drawing it ourselves. The picture is cut into tiles, and the
+/// Windows compositor (DirectComposition) puts each one in place with a 3D transform. Per frame we
+/// only send it one small matrix per tile, so the cost does not depend on the window's size.
+namespace wobbly
+
+/// Tiles per side. More is smoother but costs the compositor more.
+pub const TILES: u64 = 6
+
+/// Methods of Windows' COM objects, called through the address in the object's table.
+pub extern service Com {
+    @indirect fn call0(f: u64, this: u64) -> i32
+    @indirect fn call_out(f: u64, this: u64, mut out: u64) -> i32
+    @indirect fn call_ptr(f: u64, this: u64, p: u64) -> i32
+    @indirect fn call_int(f: u64, this: u64, v: i32) -> i32
+    @indirect fn call_floats(f: u64, this: u64, @ptr v: [f32]) -> i32
+    @indirect fn query(f: u64, this: u64, @ptr id: [u8], mut out: u64) -> i32
+    @indirect fn add_visual(f: u64, this: u64, visual: u64, above: i32, other: u64) -> i32
+    @indirect fn target_for(f: u64, this: u64, hwnd: u64, topmost: i32, mut out: u64) -> i32
+    @indirect fn create_device(f: u64, gpu: u64, @ptr id: [u8], mut out: u64) -> i32
+    @indirect fn surface_of(f: u64, this: u64, hwnd: u64, mut out: u64) -> i32
+}
+
+// IDCompositionDesktopDevice and IDCompositionVisual3
+priv const DEVICE_ID: [u8; 16] = [0xfe, 0x33, 0x46, 0x5f, 0x08, 0x1e, 0xb8, 0x4c, 0x8c, 0x75, 0xce, 0x24, 0x33, 0x3f, 0x56, 0x02]
+priv const VISUAL_ID: [u8; 16] = [0x62, 0xf4, 0x75, 0x27, 0xc1, 0xb6, 0x15, 0x40, 0xb0, 0xbe, 0xb3, 0xe7, 0xd6, 0xa4, 0x97, 0x6d]
+
+/// The method at place `i` in a COM object's table.
+priv fn method(this: u64, i: u64) -> u64 needs { Win } {
+    let table: u64 = 0
+    Win.read_word(mut table, this, 8)
+    let f: u64 = 0
+    Win.read_word(mut f, table + i * 8, 8)
+    f
+}
+
+priv fn release(this: u64) needs { Win, Com } { if this != 0 { let _ = Com.call0(method(this, 2), this) } }
+
+/// One piece on screen: the part of the source it shows and which part of the window that is.
+@derive(Copy)
+priv struct Tile { visual: u64, placer: u64, src: Rect, u0: f32, v0: f32, u1: f32, v1: f32 }
+
+pub struct Stage {
+    hwnd: u64
+    screen: Rect
+    priv device: u64
+    priv root: u64
+    priv surface: u64
+    priv tiles: Vec<Tile>
+}
+
+/// Sets up the see-through, click-through sheet over the whole desktop, showing what the hidden
+/// window `picture` holds. None if this Windows lacks what we need.
+pub fn Stage.open(hwnd: u64, picture: u64) -> Option<Stage> needs { Win, Com } {
+    let make = Win.GetProcAddress(Win.LoadLibraryW(wide("dcomp.dll")), std.bytes.of_str("DCompositionCreateDevice2\0"))
+    if make == 0 { return .None }
+    let device: u64 = 0
+    if Com.create_device(make, 0, DEVICE_ID, mut device) != 0 { return .None }
+    let target: u64 = 0
+    if Com.target_for(method(device, 24), device, hwnd, 1, mut target) != 0 { return .None }
+    let surface: u64 = 0
+    if Com.surface_of(method(device, 26), device, picture, mut surface) != 0 { return .None }
+    let root = new_visual(device)
+    if root == 0 || Com.call_ptr(method(target, 3), target, root) != 0 { return .None }
+    let _ = Win.SetLayeredWindowAttributes(hwnd, 0, 255, 2)
+    .Some(Stage {
+        hwnd, screen: Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+        device, root, surface, tiles: [],
+    })
+}
+
+priv fn new_visual(device: u64) -> u64 needs { Win, Com } {
+    let v: u64 = 0
+    let _ = Com.call_out(method(device, 6), device, mut v)
+    v
+}
+
+/// The side of a visual that takes 3D transforms.
+priv fn placer_of(visual: u64) -> u64 needs { Win, Com } {
+    if visual == 0 { return 0 }
+    let v: u64 = 0
+    let _ = Com.query(method(visual, 0), visual, VISUAL_ID, mut v)
+    v
+}
+
+/// Cuts the picture, `w` by `h` pixels, into tiles.
+pub fn Stage.load(mut s: Stage, w: f32, h: f32) -> bool needs { Win, Com } {
+    s.drop_tiles()
+    let n = TILES.to_f32()
+    for j in 0..TILES {
+        for i in 0..TILES {
+            let x0 = std.f32.round(w * i.to_f32() / n)
+            let y0 = std.f32.round(h * j.to_f32() / n)
+            let x1 = std.f32.round(w * (i + 1).to_f32() / n)
+            let y1 = std.f32.round(h * (j + 1).to_f32() / n)
+            let visual = new_visual(s.device)
+            if visual == 0 { return false }
+            let _ = Com.call_ptr(method(visual, 15), visual, s.surface)
+            let _ = Com.call_floats(method(visual, 14), visual, [x0, y0, x1, y1])
+            let _ = Com.call_int(method(visual, 12), visual, 1) // hard edges, so tiles meet without a seam
+            let _ = Com.add_visual(method(s.root, 16), s.root, visual, 0, 0)
+            s.tiles.push(Tile { visual, placer: placer_of(visual), src: Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, u0: x0 / w, v0: y0 / h, u1: x1 / w, v1: y1 / h })
+        }
+    }
+    true
+}
+
+/// Bends the picture to the mesh. It appears with the next screen refresh.
+pub fn Stage.place(s: Stage, m: Mesh) -> bool needs { Win, Com } {
+    if s.tiles.len() == 0 { return false }
+    let set = method(s.tiles[0].placer, 32)
+    for i in 0..s.tiles.len() {
+        let t = s.tiles[i]
+        let a = m.point(t.u0, t.v0)
+        let b = m.point(t.u1, t.v0)
+        let c = m.point(t.u1, t.v1)
+        let d = m.point(t.u0, t.v1)
+        let _ = Com.call_floats(set, t.placer, warp(t.src, a, b, c, d, s.screen.x, s.screen.y))
+    }
+    Com.call0(method(s.device, 3), s.device) == 0
+}
+
+/// Takes the picture down.
+pub fn Stage.clear(mut s: Stage) needs { Win, Com } {
+    if s.tiles.len() == 0 { return }
+    s.drop_tiles()
+    let _ = Com.call0(method(s.device, 3), s.device)
+}
+
+/// Forgets the tiles. The screen keeps showing them until the next commit.
+priv fn Stage.drop_tiles(mut s: Stage) needs { Win, Com } {
+    if s.tiles.len() == 0 { return }
+    let _ = Com.call0(method(s.root, 18), s.root)
+    for i in 0..s.tiles.len() {
+        let t = s.tiles[i]
+        release(t.placer)
+        release(t.visual)
+    }
+    s.tiles = []
+}
+
+/// The matrix that puts rectangle `src` onto the four corners a b c d (clockwise from top left),
+/// with (ox, oy) as the new origin. Written row by row, for row vectors, as Windows wants it.
+pub fn warp(src: Rect, a: Vec2, b: Vec2, c: Vec2, d: Vec2, ox: f32, oy: f32) -> [f32; 16] {
+    // Relative to the first corner, to keep the numbers small and exact.
+    let bx: f32 = b.x - a.x
+    let by: f32 = b.y - a.y
+    let cx: f32 = c.x - a.x
+    let cy: f32 = c.y - a.y
+    let dx: f32 = d.x - a.x
+    let dy: f32 = d.y - a.y
+    let px: f32 = bx - cx
+    let py: f32 = by - cy
+    let qx: f32 = dx - cx
+    let qy: f32 = dy - cy
+    let sx: f32 = cx - bx - dx
+    let sy: f32 = cy - by - dy
+    let det: f32 = px * qy - qx * py
+    let g: f32 = 0.0
+    let h: f32 = 0.0
+    if std.f32.abs(det) > 0.01 {
+        g = (sx * qy - qx * sy) / det
+        h = (px * sy - sx * py) / det
+    }
+    // These three are what the compositor divides by at the other corners. Near 0 the tile would
+    // shoot across the screen, so a tile that twisted is drawn a little wrong instead.
+    if std.f32.min(1.0 + g, std.f32.min(1.0 + h, 1.0 + g + h)) < 0.25 {
+        g = 0.0
+        h = 0.0
+    }
+    let tx: f32 = a.x - ox
+    let ty: f32 = a.y - oy
+    let ku: f32 = 1.0 / src.w
+    let kv: f32 = 1.0 / src.h
+    let ux: f32 = (bx + g * bx + g * tx) * ku
+    let uy: f32 = (by + g * by + g * ty) * ku
+    let uw: f32 = g * ku
+    let vx: f32 = (dx + h * dx + h * tx) * kv
+    let vy: f32 = (dy + h * dy + h * ty) * kv
+    let vw: f32 = h * kv
+    [
+        ux, uy, 0.0, uw,
+        vx, vy, 0.0, vw,
+        0.0, 0.0, 1.0, 0.0,
+        tx - ux * src.x - vx * src.y, ty - uy * src.x - vy * src.y, 0.0, 1.0 - uw * src.x - vw * src.y,
+    ]
+}

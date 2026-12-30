@@ -1,0 +1,67 @@
+/// Everyday drags, as a hand makes them, and what the window does.
+namespace wobbly
+
+/// `lean`: the furthest a window turns, in degrees. `rough`: the worst jolt of a far corner, in
+/// pixels per frame per frame. `secs`: how long it takes to rest once let go.
+@derive(Copy, Show)
+priv struct Feel { lean: f32, rough: f32, secs: f32 }
+
+/// Drags along `path` (points a hand passes, `step` seconds apart, eased), then lets go.
+priv fn drag(mode: Mode, path: [Vec2], step: f32) -> Feel {
+    let r = Rect { x: 600.0, y: 300.0, w: 1100.0, h: 700.0 }
+    let grab = Vec2 { x: 0.4, y: 0.02 }
+    let m = Mesh.new(r)
+    let out = Feel { lean: 0.0, rough: 0.0, secs: 0.0 }
+    let t: f32 = 0.0
+    let i: u64 = 0
+    let p0 = m.point(1.0, 1.0)
+    let v0 = Vec2 { x: 0.0, y: 0.0 }
+    let total: f32 = step * (path.len() - 1).to_f32()
+    while t < total + 5.0 {
+        let dt: f32 = [0.005f32, 0.0049, 0.0051, 0.005, 0.0052, 0.0048][i % 6]
+        i += 1
+        t += dt
+        let held = t < total + 0.15
+        if t < total {
+            let at: f32 = t / step
+            let k = at.to_u64()
+            let f: f32 = at - k.to_f32()
+            let e: f32 = f * f * (3.0 - 2.0 * f)
+            r.x = std.f32.round(600.0 + path[k].x + (path[k + 1].x - path[k].x) * e)
+            r.y = std.f32.round(300.0 + path[k].y + (path[k + 1].y - path[k].y) * e)
+        }
+        m.step(dt, r, if held { .Some(grab) } else { .None }, mode)
+        if !held && m.settled() { return out }
+        if !held { out.secs += dt }
+        // The top edge's direction, against the real window's.
+        let a = m.point(0.0, 0.0)
+        let b = m.point(1.0, 0.0)
+        out.lean = std.f32.max(out.lean, std.f32.abs(std.f32.atan2(b.y - a.y, b.x - a.x)) * 57.29578)
+        let p = m.point(1.0, 1.0)
+        let v = Vec2 { x: p.x - p0.x, y: p.y - p0.y }
+        out.rough = std.f32.max(out.rough, std.f32.hypot(v.x - v0.x, v.y - v0.y))
+        p0 = p
+        v0 = v
+    }
+    out
+}
+
+priv fn at(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+
+test "everyday drags stay under control in every mode" {
+    for k in 0..MODES.len() {
+        let nudge = drag(MODES[k], [at(0.0, 0.0), at(60.0, 20.0)], 0.2)
+        let across = drag(MODES[k], [at(0.0, 0.0), at(900.0, 100.0)], 0.4)
+        let flick = drag(MODES[k], [at(0.0, 0.0), at(700.0, -150.0)], 0.2)
+        let there_and_back = drag(MODES[k], [at(0.0, 0.0), at(500.0, 0.0), at(0.0, 20.0), at(500.0, 0.0)], 0.25)
+        let corner = drag(MODES[k], [at(0.0, 0.0), at(400.0, 0.0), at(600.0, 250.0), at(550.0, 500.0)], 0.2)
+        dbg((k, nudge))
+        dbg((across, flick))
+        dbg((there_and_back, corner))
+        for f in [nudge, across, flick, there_and_back, corner] {
+            assert f.lean < 6.0
+            assert f.secs < 1.6
+            assert f.rough < 5.5 // the hardest flick itself is about 2.6
+        }
+    }
+}

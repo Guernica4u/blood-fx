@@ -1,0 +1,170 @@
+/// The Windows functions the app calls, declared by hand from Microsoft's headers. Handles are
+/// plain `u64`; a trailing `W` means UTF-16 text (see `wide`).
+namespace wobbly
+
+@repr(C) @derive(Copy) pub struct Point { x: i32, y: i32 }
+@repr(C) @derive(Copy) pub struct Box4 { left: i32, top: i32, right: i32, bottom: i32 }
+@repr(C) @derive(Copy)
+pub struct Msg { hwnd: u64, message: u32, wparam: u64, lparam: i64, time: u32, x: i32, y: i32 }
+@repr(C) @derive(Copy)
+pub struct BitmapInfo {
+    size: u32, width: i32, height: i32, planes: u16, bits: u16,
+    compression: u32, image: u32, xppm: i32, yppm: i32, used: u32, important: u32,
+}
+
+@repr(C) @derive(Copy)
+pub struct Track { size: u32, flags: u32, hwnd: u64, time: u32 }
+
+@repr(C) @derive(Copy)
+pub struct Blend { op: u8, flags: u8, alpha: u8, format: u8 }
+
+pub extern service Win {
+    @c_symbol("wobbly_on_event") fn on_event_addr() -> std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>
+    @c_symbol("wobbly_wndproc") fn wndproc_addr() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    @c_symbol("wobbly_take_shot") fn take_shot_addr() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("wobbly_panelproc") fn panelproc_addr() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+
+    fn copy_in(dst: u64, @ptr src: [u32], bytes: u64) = "RtlMoveMemory"
+    fn put_job(dst: u64, job: Job, bytes: u64) = "RtlMoveMemory"
+    fn get_job(mut job: Job, src: u64, bytes: u64) = "RtlMoveMemory"
+    fn CreateThread(attrs: u64, stack: u64, f: std.ffi.CFn<fn(u64) -> u32>, param: u64, flags: u32, id: u64) -> u64 = "CreateThread"
+    fn WaitForSingleObject(h: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle"
+    fn LocalFree(p: u64) -> u64 = "LocalFree"
+    fn PrintWindow(hwnd: u64, dc: u64, flags: u32) -> i32 = "PrintWindow"
+    fn GetWindowRect(hwnd: u64, mut r: Box4) -> i32 = "GetWindowRect"
+    fn UpdateLayeredWindow(hwnd: u64, dst_dc: u64, at: Point, size: Point, src_dc: u64, from_at: Point, key: u32, blend: Blend, flags: u32) -> i32 = "UpdateLayeredWindow"
+    fn read_word(mut dst: u64, src: u64, bytes: u64) = "RtlMoveMemory"
+    fn LoadLibraryW(@ptr name: [u16]) -> u64 = "LoadLibraryW"
+    fn GetProcAddress(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    fn GetModuleHandleW(name: u64) -> u64 = "GetModuleHandleW"
+    fn GetModuleFileNameW(module: u64, @ptr mut buf: [u16], len: u32) -> u32 = "GetModuleFileNameW"
+    fn GetCurrentThreadId() -> u32 = "GetCurrentThreadId"
+    fn CreateMutexW(attrs: u64, own: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn GetLastError() -> u32 = "GetLastError"
+
+    fn CreateCompatibleDC(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn DeleteDC(dc: u64) -> i32 = "DeleteDC"
+    fn CreateDIBSection(dc: u64, info: BitmapInfo, usage: u32, mut bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection"
+    fn SelectObject(dc: u64, obj: u64) -> u64 = "SelectObject"
+    fn DeleteObject(obj: u64) -> i32 = "DeleteObject"
+    fn GdiFlush() -> i32 = "GdiFlush"
+
+    fn CreateFontW(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, out: u32, clip: u32, quality: u32, family: u32, @ptr face: [u16]) -> u64 = "CreateFontW"
+    fn SetTextColor(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn SetTextAlign(dc: u64, how: u32) -> u32 = "SetTextAlign"
+    fn SetBkMode(dc: u64, mode: i32) -> i32 = "SetBkMode"
+    fn TextOutW(dc: u64, x: i32, y: i32, @ptr text: [u16], len: i32) -> i32 = "TextOutW"
+    fn BitBlt(dc: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, op: u32) -> i32 = "BitBlt"
+    fn GetDC(hwnd: u64) -> u64 = "GetDC"
+    fn ReleaseDC(hwnd: u64, dc: u64) -> i32 = "ReleaseDC"
+    fn ValidateRect(hwnd: u64, rect: u64) -> i32 = "ValidateRect"
+    fn InvalidateRect(hwnd: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect"
+
+    fn DrawIconEx(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, frame: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx"
+    fn LoadImageW(module: u64, id: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW"
+    fn DestroyIcon(icon: u64) -> i32 = "DestroyIcon"
+
+    fn DwmFlush() -> i32 = "DwmFlush"
+    fn dwm_rect(hwnd: u64, attr: u32, mut out: Box4, size: u32) -> i32 = "DwmGetWindowAttribute"
+    fn dwm_u32(hwnd: u64, attr: u32, mut out: u32, size: u32) -> i32 = "DwmGetWindowAttribute"
+
+    fn dwm_set_u32(hwnd: u64, attr: u32, @ptr value: [u32], size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn reg_get_u32(key: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, kind: u64, mut out: u32, mut size: u32) -> i32 = "RegGetValueW"
+    fn reg_exists(key: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, kind: u64, out: u64, size: u64) -> i32 = "RegGetValueW"
+    fn reg_set_u32(key: u64, @ptr path: [u16], @ptr name: [u16], kind: u32, @ptr data: [u32], size: u32) -> i32 = "RegSetKeyValueW"
+    fn reg_set_text(key: u64, @ptr path: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], size: u32) -> i32 = "RegSetKeyValueW"
+    fn reg_delete(key: u64, @ptr path: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+    fn Shell_NotifyIconW(what: u32, @ptr data: [u8]) -> i32 = "Shell_NotifyIconW"
+
+    fn ShellExecuteW(hwnd: u64, verb: u64, @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW"
+
+    fn SetProcessDpiAwarenessContext(context: i64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn GetDpiForWindow(hwnd: u64) -> u32 = "GetDpiForWindow"
+    fn GetSystemMetrics(what: i32) -> i32 = "GetSystemMetrics"
+    fn GetCursorPos(mut p: Point) -> i32 = "GetCursorPos"
+    fn SetCursor(cursor: u64) -> u64 = "SetCursor"
+    fn LoadCursorW(module: u64, id: u64) -> u64 = "LoadCursorW"
+    fn TrackMouseEvent(t: Track) -> i32 = "TrackMouseEvent"
+    fn SetTimer(hwnd: u64, id: u64, ms: u32, f: u64) -> u64 = "SetTimer"
+    fn KillTimer(hwnd: u64, id: u64) -> i32 = "KillTimer"
+    fn LocalAlloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc"
+    fn GetKeyState(key: i32) -> i16 = "GetKeyState"
+    fn GetAsyncKeyState(key: i32) -> i16 = "GetAsyncKeyState"
+
+    fn GetMessageW(mut m: Msg, hwnd: u64, lo: u32, hi: u32) -> i32 = "GetMessageW"
+    fn PeekMessageW(mut m: Msg, hwnd: u64, lo: u32, hi: u32, remove: u32) -> i32 = "PeekMessageW"
+    fn DispatchMessageW(m: Msg) -> i64 = "DispatchMessageW"
+    fn PostMessageW(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i32 = "PostMessageW"
+    fn SendMessageW(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "SendMessageW"
+    fn PostQuitMessage(code: i32) = "PostQuitMessage"
+    fn FindWindowW(@ptr class: [u16], @ptr title: [u16]) -> u64 = "FindWindowW"
+    fn AdjustWindowRectExForDpi(mut r: Box4, style: u32, menu: i32, ex: u32, dpi: u32) -> i32 = "AdjustWindowRectExForDpi"
+    fn PostThreadMessageW(thread: u32, message: u32, wparam: u64, lparam: i64) -> i32 = "PostThreadMessageW"
+    fn SendMessageTimeoutW(hwnd: u64, message: u32, wparam: u64, lparam: i64, flags: u32, ms: u32, mut out: u64) -> i64 = "SendMessageTimeoutW"
+    fn RegisterWindowMessageW(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW"
+    fn DefWindowProcW(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "DefWindowProcW"
+
+    fn CreateWindowExW(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn SetWindowPos(hwnd: u64, after: i64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn ShowWindow(hwnd: u64, how: i32) -> i32 = "ShowWindow"
+    fn IsWindow(hwnd: u64) -> i32 = "IsWindow"
+    fn IsWindowVisible(hwnd: u64) -> i32 = "IsWindowVisible"
+    fn IsIconic(hwnd: u64) -> i32 = "IsIconic"
+    fn IsZoomed(hwnd: u64) -> i32 = "IsZoomed"
+    fn IsWindowArranged(hwnd: u64) -> i32 = "IsWindowArranged"
+    fn GetTopWindow(hwnd: u64) -> u64 = "GetTopWindow"
+    fn GetWindow(hwnd: u64, which: u32) -> u64 = "GetWindow"
+    fn GetShellWindow() -> u64 = "GetShellWindow"
+    fn GetWindowLongPtrW(hwnd: u64, index: i32) -> i64 = "GetWindowLongPtrW"
+    fn SetWindowLongPtrW(hwnd: u64, index: i32, value: i64) -> i64 = "SetWindowLongPtrW"
+    fn GetLayeredWindowAttributes(hwnd: u64, mut key: u32, mut alpha: u8, mut flags: u32) -> i32 = "GetLayeredWindowAttributes"
+    fn SetLayeredWindowAttributes(hwnd: u64, key: u32, alpha: u8, flags: u32) -> i32 = "SetLayeredWindowAttributes"
+    fn GetPropW(hwnd: u64, @ptr name: [u16]) -> u64 = "GetPropW"
+    fn SetPropW(hwnd: u64, @ptr name: [u16], value: u64) -> i32 = "SetPropW"
+    fn RemovePropW(hwnd: u64, @ptr name: [u16]) -> u64 = "RemovePropW"
+    fn SetWinEventHook(lo: u32, hi: u32, module: u64, f: std.ffi.CFn<fn(u64, u32, u64, i32, i32, u32, u32) -> ()>, process: u32, thread: u32, flags: u32) -> u64 = "SetWinEventHook"
+
+    fn LoadIconW(module: u64, id: u64) -> u64 = "LoadIconW"
+    fn SetForegroundWindow(hwnd: u64) -> i32 = "SetForegroundWindow"
+    fn CreatePopupMenu() -> u64 = "CreatePopupMenu"
+    fn AppendMenuW(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW"
+    fn TrackPopupMenu(menu: u64, flags: u32, x: i32, y: i32, zero: i32, hwnd: u64, rect: u64) -> i32 = "TrackPopupMenu"
+    fn DestroyMenu(menu: u64) -> i32 = "DestroyMenu"
+    fn MessageBoxW(hwnd: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW"
+}
+
+/// Zero-ended UTF-16, as Windows wants its text. Only plain ASCII is used here.
+pub fn wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len() + 1)
+    for i in 0..s.len() { out.push(s.byte(i).to_u16()) }
+    out.push(0)
+    out
+}
+
+/// A drawing surface in memory that both Windows and we can reach. Call `close` when done.
+@derive(Copy)
+pub struct Canvas { dc: u64, bitmap: u64, old: u64, bits: u64, w: u64, h: u64 }
+
+pub fn Canvas.open(w: u64, h: u64) -> Option<Canvas> needs { Win } {
+    let info = BitmapInfo {
+        size: 40, width: w.to_i32(), height: 0 - h.to_i32(), planes: 1, bits: 32,
+        compression: 0, image: 0, xppm: 0, yppm: 0, used: 0, important: 0,
+    }
+    let dc = Win.CreateCompatibleDC(0)
+    if dc == 0 { return .None }
+    let bits: u64 = 0
+    let bitmap = Win.CreateDIBSection(dc, info, 0, mut bits, 0, 0)
+    if bitmap == 0 || bits == 0 {
+        let _ = Win.DeleteDC(dc)
+        return .None
+    }
+    let old = Win.SelectObject(dc, bitmap)
+    .Some(Canvas { dc, bitmap, old, bits, w, h })
+}
+
+pub fn Canvas.close(c: Canvas) needs { Win } {
+    let _ = Win.SelectObject(c.dc, c.old)
+    let _ = Win.DeleteObject(c.bitmap)
+    let _ = Win.DeleteDC(c.dc)
+}

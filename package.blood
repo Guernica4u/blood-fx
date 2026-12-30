@@ -1,0 +1,31 @@
+/// Wobbly Windows: windows bend like jelly while you drag them. Pure Blood, no C files.
+Package {
+    name: "wobbly"
+    version: "1.0.0"
+    entry: "wobbly.main"
+    ffi: Ffi {
+        symbols: [
+            "wobbly_on_event", "wobbly_wndproc", "wobbly_panelproc", "wobbly_take_shot",
+            "CreateThread", "WaitForSingleObject", "CloseHandle", "LocalFree", "PrintWindow", "GetWindowRect", "UpdateLayeredWindow",
+            "@indirect", "RtlMoveMemory", "LoadLibraryW", "GetProcAddress", "GetModuleHandleW", "GetModuleFileNameW", "GetCurrentThreadId", "CreateMutexW", "GetLastError",
+            "CreateCompatibleDC", "DeleteDC", "CreateDIBSection", "SelectObject", "DeleteObject", "GdiFlush",
+            "CreateFontW", "SetTextColor", "SetBkMode", "SetTextAlign", "TextOutW", "BitBlt", "GetDC", "ReleaseDC", "ValidateRect", "InvalidateRect",
+            "ShellExecuteW", "PostMessageW", "SendMessageW", "PostQuitMessage", "FindWindowW", "AdjustWindowRectExForDpi",
+            "DrawIconEx", "LoadImageW", "DestroyIcon", "SetCursor", "LoadCursorW", "TrackMouseEvent", "SetTimer", "KillTimer", "LocalAlloc", "GetKeyState",
+            "DwmFlush",  "DwmSetWindowAttribute", "DwmGetWindowAttribute",
+            "RegGetValueW", "RegSetKeyValueW", "RegDeleteKeyValueW", "Shell_NotifyIconW",
+            "SetProcessDpiAwarenessContext", "GetDpiForWindow", "GetSystemMetrics", "GetCursorPos", "GetAsyncKeyState",
+            "GetMessageW", "PeekMessageW", "DispatchMessageW", "PostThreadMessageW", "SendMessageTimeoutW", "RegisterWindowMessageW", "DefWindowProcW",
+            "CreateWindowExW", "SetWindowPos", "ShowWindow",
+            "IsWindow", "IsWindowVisible", "IsIconic", "IsZoomed", "IsWindowArranged", "GetTopWindow", "GetWindow", "GetShellWindow",
+            "GetWindowLongPtrW", "SetWindowLongPtrW", "GetLayeredWindowAttributes", "SetLayeredWindowAttributes",
+            "GetPropW", "SetPropW", "RemovePropW", "SetWinEventHook", "LoadIconW", "SetForegroundWindow",
+            "CreatePopupMenu", "AppendMenuW", "TrackPopupMenu", "DestroyMenu", "MessageBoxW",
+        ]
+        windows: Link {
+            libs: ["user32", "gdi32", "dwmapi", "shell32", "advapi32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    windows: Windows { icon: "assets/app.ico", product: "Blood FX", description: "Blood FX" }
+}
