@@ -1,0 +1,2 @@
+# GitHub does not know Blood yet and would call this a Batchfile project.
+*.cmd linguist-detectable=false
